@@ -1,0 +1,352 @@
+name: build
+
+# Builds Timebridge from its private code repo and publishes the release here, where everyone downloads it
+# and where the apps look for updates. It runs in this public repo because GitHub's runners are free for
+# public repos (in a private repo a Mac minute counts as ten).
+#
+# Started by scripts/release.sh in the code repo, after it pushes the tag:
+#   gh workflow run build.yml -R faisalkhan-tz/jgs-releases -f tag=v0.6.8
+# A test build (nothing published): add -f publish=false, and -f mac_only=true for only the Mac app;
+# the tag may then be a branch of the code repo.
+#
+# Only the built apps are published, never the code. The logs are public, though, so a compiler error
+# would show a few lines of it; the lints and tests run in the code repo's own CI, before a release.
+# No caches here: a pull request from a fork could read them, and they would hold the built code.
+#
+# Secrets: CODE_DEPLOY_KEY (a read-only deploy key of the code repo), TAURI_SIGNING_PRIVATE_KEY and
+# TAURI_SIGNING_PRIVATE_KEY_PASSWORD (the update key), TIMEBRIDGE_ANDROID_KEYSTORE (the .jks, base64) and
+# TIMEBRIDGE_ANDROID_KEYSTORE_PASSWORD. All of them are kept in %USERPROFILE%\.tauri on the owner's PC.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The code repo's tag to build, like v0.6.8 (a branch for a test build)"
+        required: true
+        type: string
+      publish:
+        description: "Publish the release (off: only build, for a test)"
+        type: boolean
+        default: true
+      mac_only:
+        description: "Only the Mac app (for a test)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # the release, in this repo
+
+concurrency:
+  group: build-${{ inputs.tag }}
+
+env:
+  CODE_REPO: faisalkhan-tz/jgs-jira-github-sync
+  TAG: ${{ inputs.tag }}
+  INSTALLER: Timebridge-windows-x64-setup.exe
+
+jobs:
+  # Before the long builds: the code is there, its seven version files agree, the tag is the version,
+  # and CHANGELOG.md has the version's notes.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.CODE_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Same version in all seven files, and in the tag
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          scripts/check-versions.sh
+          if [[ "$PUBLISH" == "true" ]]; then
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)
+            [[ "$TAG" == "v$version" ]] || { echo "::error::Tag $TAG doesn't match version $version"; exit 1; }
+            scripts/release-notes.sh "$version" >/dev/null
+          fi
+
+  app:
+    needs: check
+    if: ${{ !inputs.mac_only }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.CODE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: app
+
+      - name: Build the signed installer
+        working-directory: app
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --config '{"bundle":{"createUpdaterArtifacts":true}}'
+
+      # latest.json: what the app reads to find a new version, with the installer's signature.
+      - name: Installer and update file
+        shell: bash
+        run: |
+          version=$(sed -n 's/^  "version": "\(.*\)",/\1/p' app/src-tauri/tauri.conf.json | head -1)
+          setup=$(ls target/release/bundle/nsis/*-setup.exe | head -1)
+          cp "$setup" "$INSTALLER"
+          cp "$setup.sig" "$INSTALLER.sig"
+          # The version's notes from CHANGELOG.md: in full for the release page, one line for the app's banner.
+          scripts/release-notes.sh "$version" > release-notes.md || echo "Test build of $TAG" > release-notes.md
+          export VERSION="$version" NOTES="$(scripts/release-notes.sh "$version" --short || true)" SIGNATURE="$(cat "$setup.sig")"
+          export URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$INSTALLER"
+          # Written by node, so quotes and other characters in the notes stay valid JSON.
+          node -e '
+            const e = process.env;
+            const latest = {
+              version: e.VERSION,
+              notes: e.NOTES,
+              pub_date: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+              platforms: { "windows-x86_64": { signature: e.SIGNATURE, url: e.URL } },
+            };
+            require("fs").writeFileSync("latest.json", JSON.stringify(latest, null, 2) + "\n");
+          '
+          cat latest.json release-notes.md
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Timebridge-windows-x64
+          path: |
+            ${{ env.INSTALLER }}
+            latest.json
+
+      - if: ${{ inputs.publish }}
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: Timebridge ${{ inputs.tag }}
+          body_path: release-notes.md
+          files: |
+            ${{ env.INSTALLER }}
+            latest.json
+
+      # Check the release the way an installed app sees it: the public latest.json has this version, and its
+      # installer link gives back this very file, with this signature. A mismatch fails the run (red in Actions).
+      - name: Check what the app will download
+        if: ${{ inputs.publish }}
+        shell: bash
+        run: |
+          version=$(sed -n 's/^  "version": "\(.*\)",/\1/p' app/src-tauri/tauri.conf.json | head -1)
+          want_sha=$(sha256sum "$INSTALLER" | cut -d' ' -f1)
+          want_sig=$(cat "$INSTALLER.sig")
+          # GitHub's download servers can take a little while to serve a new release.
+          fetch() { for i in 1 2 3 4 5 6; do curl -fsSL --max-time 120 -o "$2" "$1" && return 0; echo "try $i: $1 not ready"; sleep 20; done; return 1; }
+          fetch "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" published.json \
+            || { echo "::error::latest.json couldn't be downloaded"; exit 1; }
+          field() { node -p "const j = require('./published.json'); ($1) ?? ''"; }
+          got_version=$(field 'j.version')
+          url=$(field 'j.platforms?.["windows-x86_64"]?.url')
+          got_sig=$(field 'j.platforms?.["windows-x86_64"]?.signature')
+          [[ "$got_version" == "$version" ]] || { echo "::error::Published latest.json says $got_version, not $version (is this release marked latest?)"; exit 1; }
+          [[ -n "$got_sig" && "$got_sig" == "$want_sig" ]] || { echo "::error::The signature in latest.json doesn't match the build's"; exit 1; }
+          fetch "$url" published-setup.exe || { echo "::error::The installer link in latest.json doesn't download: $url"; exit 1; }
+          got_sha=$(sha256sum published-setup.exe | cut -d' ' -f1)
+          [[ "$got_sha" == "$want_sha" ]] || { echo "::error::The installer at $url isn't the one built here"; exit 1; }
+          {
+            echo "### Release v$version checked"
+            echo "- latest.json: version $got_version, signature matches"
+            echo "- Installer: $url"
+            echo "- SHA-256: \`$got_sha\` ($(stat -c %s published-setup.exe) bytes), same as built"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The phone app: Timebridge-android.apk, and android.json (what the phone app reads to offer an update).
+  # Runs after the desktop job, which creates the release.
+  android:
+    needs: app
+    runs-on: ubuntu-latest
+    env:
+      APK: Timebridge-android.apk
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.CODE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: mobile
+
+      # The runner has the Android SDK, an NDK and Java 17; the key comes from the secrets.
+      - name: Build the signed APK
+        working-directory: mobile
+        env:
+          KEYSTORE_B64: ${{ secrets.TIMEBRIDGE_ANDROID_KEYSTORE }}
+          TIMEBRIDGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.TIMEBRIDGE_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          [[ -n "$KEYSTORE_B64" ]] || { echo "::error::The TIMEBRIDGE_ANDROID_KEYSTORE secret is missing"; exit 1; }
+          export TIMEBRIDGE_ANDROID_KEYSTORE="$RUNNER_TEMP/timebridge-android.jks"
+          echo "$KEYSTORE_B64" | base64 -d > "$TIMEBRIDGE_ANDROID_KEYSTORE"
+          export JAVA_HOME="$JAVA_HOME_17_X64" NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          chmod +x src-tauri/gen/android/gradlew
+          npx tauri android build --target aarch64 --apk
+          rm -f "$TIMEBRIDGE_ANDROID_KEYSTORE"
+
+      # android.json: the version, a one-line summary and the APK's link and SHA-256. A release APK that
+      # isn't signed (a missing or wrong key) fails here, not on people's phones.
+      - name: APK and update file
+        run: |
+          version=$(sed -n 's/^  "version": "\(.*\)",/\1/p' mobile/src-tauri/tauri.conf.json | head -1)
+          cp mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk "$APK"
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs "$APK" | grep -q "CN=Timebridge" || { echo "::error::The APK isn't signed with the Timebridge key"; exit 1; }
+          export VERSION="$version" NOTES="$(scripts/release-notes.sh "$version" --short || true)" SHA="$(sha256sum "$APK" | cut -d' ' -f1)"
+          export URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APK"
+          node -e '
+            const e = process.env;
+            const j = { version: e.VERSION, notes: e.NOTES, url: e.URL, sha256: e.SHA };
+            require("fs").writeFileSync("android.json", JSON.stringify(j, null, 2) + "\n");
+          '
+          cat android.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Timebridge-android
+          path: |
+            ${{ env.APK }}
+            android.json
+
+      - if: ${{ inputs.publish }}
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: |
+            ${{ env.APK }}
+            android.json
+
+  # The Mac app: Timebridge-mac.dmg, one universal app for Apple silicon and Intel Macs. Not signed by
+  # Apple yet (no Apple Developer account): it is signed ad hoc, so macOS opens it after the person
+  # allows it once (System Settings > Privacy & Security > Open Anyway).
+  # Updates: Timebridge-mac.app.tar.gz, signed with the same update key as Windows, and the darwin entries
+  # it adds to the release's latest.json. The app downloads and installs it itself; macOS only holds back
+  # files a browser downloaded, not ones the app downloads.
+  # Runs after the desktop job, which creates the release and its latest.json; alone with mac_only.
+  mac:
+    needs: [check, app]
+    if: ${{ always() && needs.check.result == 'success' && (needs.app.result == 'success' || (inputs.mac_only && needs.app.result == 'skipped')) }}
+    runs-on: macos-latest
+    env:
+      DMG: Timebridge-mac.dmg
+      UPDATE: Timebridge-mac.app.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.CODE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: app
+
+      # signingIdentity "-": signed ad hoc (Apple silicon runs nothing unsigned). The "app" bundle with
+      # createUpdaterArtifacts gives the signed .app.tar.gz that the updater installs.
+      - name: Build the .dmg and the update
+        working-directory: app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":true,"macOS":{"signingIdentity":"-","minimumSystemVersion":"11.0"}}}'
+
+      - name: The .dmg and the update
+        run: |
+          dmg=$(find target -path "*bundle/dmg/*.dmg" | head -1)
+          [[ -n "$dmg" ]] || { echo "::error::No .dmg was built"; find target -path "*bundle*" -maxdepth 5; exit 1; }
+          cp "$dmg" "$DMG"
+          update=$(find target -path "*bundle/macos/*.app.tar.gz" | head -1)
+          [[ -n "$update" && -f "$update.sig" ]] || { echo "::error::No signed .app.tar.gz was built"; find target -path "*bundle/macos*" -maxdepth 6; exit 1; }
+          cp "$update" "$UPDATE"
+          cp "$update.sig" "$UPDATE.sig"
+          # What is inside: the signature (ad hoc) and both kinds of Mac. Shown only; the .dmg is what counts.
+          app=$(find target -path "*bundle/macos/*.app" -maxdepth 6 | head -1)
+          echo "dmg: $dmg, app: $app, update: $update"
+          codesign -dv "$app" 2>&1 || true
+          lipo -archs "$app/Contents/MacOS/"* || true
+          {
+            echo "### Mac: $DMG, $(stat -f %z "$DMG") bytes, SHA-256 $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
+            echo "### Mac update: $UPDATE, $(stat -f %z "$UPDATE") bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The release's latest.json, written by the desktop job, gets the Mac entries: the same universal
+      # app for Apple silicon and Intel.
+      - name: Add the Mac to latest.json
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -D published --clobber \
+            || { echo "::error::The release's latest.json couldn't be downloaded"; exit 1; }
+          export SIGNATURE="$(cat "$UPDATE.sig")"
+          export URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$UPDATE"
+          node -e '
+            const fs = require("fs"), e = process.env;
+            const latest = JSON.parse(fs.readFileSync("published/latest.json", "utf8"));
+            for (const p of ["darwin-aarch64", "darwin-x86_64"]) latest.platforms[p] = { signature: e.SIGNATURE, url: e.URL };
+            fs.writeFileSync("latest.json", JSON.stringify(latest, null, 2) + "\n");
+          '
+          cat latest.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Timebridge-mac
+          path: |
+            ${{ env.DMG }}
+            ${{ env.UPDATE }}
+            ${{ env.UPDATE }}.sig
+
+      # The update file first, then latest.json, so latest.json never points at a file that isn't there yet.
+      - if: ${{ inputs.publish }}
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: |
+            ${{ env.DMG }}
+            ${{ env.UPDATE }}
+      - if: ${{ inputs.publish }}
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ inputs.tag }}
+          overwrite_files: true
+          files: latest.json
+
+      # Like the Windows check: the public latest.json has the Mac, and its link gives back this very file.
+      - name: Check what the Mac app will download
+        if: ${{ inputs.publish }}
+        run: |
+          want_sha=$(shasum -a 256 "$UPDATE" | cut -d' ' -f1)
+          want_sig=$(cat "$UPDATE.sig")
+          fetch() { for i in 1 2 3 4 5 6; do curl -fsSL --max-time 120 -o "$2" "$1" && return 0; echo "try $i: $1 not ready"; sleep 20; done; return 1; }
+          fetch "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" check.json \
+            || { echo "::error::latest.json couldn't be downloaded"; exit 1; }
+          field() { node -p "const j = require('./check.json'); ($1) ?? ''"; }
+          for p in darwin-aarch64 darwin-x86_64; do
+            [[ "$(field "j.platforms?.['$p']?.signature")" == "$want_sig" ]] || { echo "::error::latest.json has no $p entry with this build's signature"; exit 1; }
+          done
+          url=$(field "j.platforms?.['darwin-aarch64']?.url")
+          fetch "$url" published-update.tar.gz || { echo "::error::The Mac update link in latest.json doesn't download: $url"; exit 1; }
+          [[ "$(shasum -a 256 published-update.tar.gz | cut -d' ' -f1)" == "$want_sha" ]] || { echo "::error::The Mac update at $url isn't the one built here"; exit 1; }
+          echo "- Mac update: $url, same as built; latest.json has darwin-aarch64 and darwin-x86_64" >> "$GITHUB_STEP_SUMMARY"
